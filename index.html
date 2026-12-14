@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>版面格線求解 Grid Layout Solver</title>
+<style>
+:root{--bg:#121110;--panel:#1d1b18;--ink:#f4efe4;--muted:#aca294;--accent:#ff8a5c;--accent2:#7fd1a8;--line:#37322b}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC","PingFang TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{padding:28px 18px 8px;max-width:1100px;margin:auto}h1{margin:0;font-size:clamp(28px,6vw,44px)}h1 span{color:var(--accent)}
+.sub{color:var(--muted);max-width:800px}main{max-width:1100px;margin:auto;padding:14px 18px 30px;display:grid;gap:16px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:16px}
+canvas{width:100%;height:auto;display:block;background:#f7f2e7;border-radius:10px;border:1px solid var(--line)}
+@media(min-width:860px){.grid2{display:grid;grid-template-columns:1.5fr 1fr;gap:16px}.controls{display:grid;grid-template-columns:1fr 1fr;gap:14px}}
+label{display:block;font-weight:700;margin-bottom:4px}label output{color:var(--accent)}
+input[type=range]{width:100%;accent-color:var(--accent)}select{width:100%;padding:9px;border-radius:10px;border:1px solid var(--line);background:#121110;color:var(--ink)}
+.btns{display:flex;flex-wrap:wrap;gap:8px}button{background:#2a2620;color:var(--ink);border:1px solid var(--line);border-radius:999px;padding:8px 14px;cursor:pointer;font-size:15px}
+button:hover,button[aria-pressed=true]{border-color:var(--accent);color:var(--accent)}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(125px,1fr));gap:10px}.stat{background:#151311;border:1px solid var(--line);border-radius:12px;padding:10px}.stat b{display:block;font-size:22px;color:var(--accent2);font-variant-numeric:tabular-nums}.stat span{color:var(--muted);font-size:13px}
+table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}th,td{border:1px solid var(--line);padding:5px;text-align:left}
+.note{color:var(--muted);font-size:14px}footer{max-width:1100px;margin:auto;padding:0 18px 34px;color:var(--muted);font-size:14px}
+.scroll{overflow-x:auto}.check{display:flex;gap:16px;flex-wrap:wrap}.check label{font-weight:400}
+</style>
+</head>
+<body>
+<header>
+<h1>版面格線求解 <span>Grid Layout Solver</span></h1>
+<p class="sub">把標題、內文、圖片、引言區塊放進編輯格線：欄跨距（column span）可選、所有區塊頂邊與高度都對齊 baseline 格線。求解器以 beam search 探索放置順序，目標函數同時懲罰留白浪費、欄位不平衡、偏離偏好跨距與閱讀順序倒退——不是貪婪塞滿而已。</p>
+</header>
+<main>
+<section class="card">
+<div class="btns" id="presetBtns"></div>
+<div style="height:12px"></div>
+<canvas id="stage" width="960" height="1180" aria-label="格線版面預覽"></canvas>
+<div style="height:10px"></div>
+<div class="check">
+<label><input type="checkbox" id="showGrid" checked> 顯示欄格線</label>
+<label><input type="checkbox" id="showBaseline" checked> 顯示 baseline</label>
+<label><input type="checkbox" id="showGreedy"> 並排顯示貪婪法對照</label>
+</div>
+</section>
+<div class="grid2">
+<section class="card">
+<h2 style="margin-top:0">求解參數</h2>
+<div class="controls">
+<div><label for="cols">欄數 columns <output id="colsOut">6</output></label><input id="cols" type="range" min="4" max="8" step="1" value="6"></div>
+<div><label for="baseline">baseline 單位 <output id="baselineOut">16</output></label><input id="baseline" type="range" min="12" max="24" step="2" value="16"></div>
+<div><label for="wSpace">留白權重 <output id="wSpaceOut">1.0</output></label><input id="wSpace" type="range" min="0" max="30" step="1" value="10"></div>
+<div><label for="wBalance">平衡權重 <output id="wBalanceOut">0.6</output></label><input id="wBalance" type="range" min="0" max="30" step="1" value="6"></div>
+<div><label for="count">區塊數 <output id="countOut">10</output></label><input id="count" type="range" min="6" max="14" step="1" value="10"></div>
+<div><label for="seed">隨機種子 seed</label><select id="seed"><option>7</option><option>13</option><option>42</option><option>99</option><option>2026</option></select></div>
+</div>
+<div style="height:12px"></div>
+<div class="btns"><button id="solve">重新求解</button><button id="shuffle">換一批區塊</button></div>
+<p class="note">目標函數（越低越好）＝ 留白格 × w<sub>space</sub> ＋ 欄佔用變異 × w<sub>balance</sub> ＋ 跨距偏離 ＋ 底部不齊 ＋ 總高懲罰。硬約束：不重疊、不出欄、y 與高度皆為 baseline 整數倍。</p>
+</section>
+<section class="card">
+<h2 style="margin-top:0">求解結果</h2>
+<div class="stats">
+<div class="stat"><b id="stScore">–</b><span>目標函數分數</span></div>
+<div class="stat"><b id="stGreedy">–</b><span>貪婪法分數</span></div>
+<div class="stat"><b id="stWhite">–</b><span>留白比例</span></div>
+<div class="stat"><b id="stHeight">–</b><span>版面高（baseline 列）</span></div>
+<div class="stat"><b id="stBalance">–</b><span>欄平衡（變異）</span></div>
+<div class="stat"><b id="stMs">–</b><span>求解耗時 ms</span></div>
+</div>
+<p class="note" id="verdict"></p>
+</section>
+</div>
+<section class="card">
+<h2 style="margin-top:0">放置清單</h2>
+<div class="scroll" id="placements"></div>
+</section>
+</main>
+<footer>免責聲明：非營利教育用途，教學示意模型。區塊內容為示意文字與圖形，目標函數權重為教學設定，實際編輯排版仍需人工判斷。</footer>
+<script>
+'use strict';
+/* ---------- Editorial grid model ----------
+   Units: abstract px. Columns of colW with gutters; vertical rhythm is the
+   baseline unit. Every placement: x/w from column geometry, y/h exact
+   multiples of baseline (baseline alignment is a hard constraint). */
+var DEFAULT_GRID={columns:6,colW:118,gutter:22,baseline:16,margin:36,maxRows:220};
+var DEFAULT_WEIGHTS={whitespace:1.0,balance:0.6,span:2.0,ragged:0.35,height:0.55,order:6.0};
+function mulberry32(seed){
+  var a=seed>>>0;
+  return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);
+    t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};
+}
+var TYPE_LABEL={title:'標題',text:'內文',image:'圖片',quote:'引言',caption:'圖說'};
+/* Block: preferred span + allowed span range; text height in baseline rows;
+   image height derives from aspect ratio and chosen span width. */
+function createBlocks(preset,seed,count){
+  var rnd=mulberry32(seed==null?7:seed);
+  var recipes={
+    magazine:[['title',6,4,6,5],['text',3,2,3,16],['image',3,2,4,0],['text',2,2,3,13],
+      ['quote',2,2,3,7],['text',3,2,4,18],['image',4,3,6,0],['caption',4,2,4,3],
+      ['text',2,2,3,12],['text',3,2,3,15],['image',2,2,3,0],['quote',3,2,4,6],
+      ['text',4,3,4,14],['text',2,2,2,11]],
+    news:[['title',6,4,6,4],['text',2,2,2,20],['text',2,2,2,18],['image',2,2,3,0],
+      ['text',3,2,3,15],['quote',3,2,3,6],['text',2,2,3,17],['image',3,2,4,0],
+      ['caption',3,2,3,3],['text',2,2,2,14],['title',4,3,6,3],['text',3,2,4,16],
+      ['text',2,2,2,12],['image',2,2,2,0]],
+    photo:[['title',5,4,6,5],['image',6,4,6,0],['caption',6,3,6,3],['image',3,2,3,0],
+      ['image',3,2,3,0],['text',4,3,4,12],['quote',2,2,2,8],['image',4,3,4,0],
+      ['text',2,2,3,14],['image',2,2,3,0],['text',3,2,3,13],['image',3,2,4,0],
+      ['caption',3,2,3,3],['text',4,2,4,11]],
+    poster:[['title',6,5,6,7],['quote',3,2,3,8],['image',3,2,4,0],['text',2,2,2,16],
+      ['text',2,2,2,16],['text',2,2,2,16],['image',4,3,6,0],['caption',2,2,3,4],
+      ['text',3,2,3,13],['quote',3,2,4,7],['image',2,2,3,0],['text',4,3,4,12],
+      ['text',2,2,2,10],['title',4,3,6,4]]
+  };
+  var recipe=recipes[preset]||recipes.magazine;
+  var n=Math.max(1,Math.min(count==null?10:count,recipe.length));
+  var blocks=[];
+  for(var i=0;i<n;i++){
+    var r=recipe[i];
+    var jitter=r[0]==='image'?0:Math.floor(rnd()*5)-2; // deterministic per seed
+    blocks.push({
+      id:'b'+(i+1),type:r[0],label:TYPE_LABEL[r[0]]+' '+(i+1),
+      prefSpan:r[1],minSpan:r[2],maxSpan:r[3],
+      rows:Math.max(3,r[4]+jitter),
+      aspect:r[0]==='image'?(1.25+rnd()*0.7):null,
+      priority:recipe.length-i
+    });
+  }
+  return blocks;
+}
+function spanWidth(span,grid){return span*grid.colW+(span-1)*grid.gutter;}
+function blockRows(block,span,grid){
+  if(block.type==='image'&&block.aspect){
+    return Math.max(4,Math.round(spanWidth(span,grid)/block.aspect/grid.baseline));
+  }
+  // narrower text columns need more lines: scale rows by prefSpan/span
+  return Math.max(3,Math.round(block.rows*block.prefSpan/span));
+}
+function placementGeom(p,grid){
+  return {x:grid.margin+p.col*(grid.colW+grid.gutter),
+          y:grid.margin+p.row*grid.baseline,
+          w:spanWidth(p.colSpan,grid),
+          h:p.rowSpan*grid.baseline};
+}
+function overlaps(a,b){
+  return a.col<b.col+b.colSpan&&b.col<a.col+a.colSpan&&
+         a.row<b.row+b.rowSpan&&b.row<a.row+a.rowSpan;
+}
+function anyOverlap(placements){
+  for(var i=0;i<placements.length;i++)
+    for(var j=i+1;j<placements.length;j++)
+      if(overlaps(placements[i],placements[j]))return true;
+  return false;
+}
+/* Objective evaluation of a complete (or partial) layout. Lower is better. */
+function evaluateLayout(placements,blocks,grid,weights){
+  grid=Object.assign({},DEFAULT_GRID,grid||{});
+  weights=Object.assign({},DEFAULT_WEIGHTS,weights||{});
+  var byId={};blocks.forEach(function(b){byId[b.id]=b;});
+  var heightRows=0,colOcc=new Array(grid.columns).fill(0),occupied=0,spanDev=0;
+  placements.forEach(function(p){
+    heightRows=Math.max(heightRows,p.row+p.rowSpan);
+    occupied+=p.colSpan*p.rowSpan;
+    for(var c=p.col;c<p.col+p.colSpan;c++)colOcc[c]+=p.rowSpan;
+    var b=byId[p.id];
+    if(b)spanDev+=Math.abs(p.colSpan-b.prefSpan);
+  });
+  var totalCells=heightRows*grid.columns;
+  var whitespaceCells=Math.max(0,totalCells-occupied);
+  var mean=colOcc.reduce(function(s,v){return s+v;},0)/grid.columns;
+  var variance=colOcc.reduce(function(s,v){return s+(v-mean)*(v-mean);},0)/grid.columns;
+  var bottoms=placements.map(function(p){return p.row+p.rowSpan;});
+  var ragged=bottoms.length?Math.max.apply(null,bottoms)-Math.min.apply(null,bottoms):0;
+  // reading-order inversions: later block placed strictly above an earlier one
+  var inversions=0;
+  for(var i=0;i<placements.length;i++)for(var j=i+1;j<placements.length;j++)
+    if(placements[j].row+placements[j].rowSpan<=placements[i].row)inversions++;
+  var score=whitespaceCells*weights.whitespace
+    +variance*weights.balance
+    +spanDev*weights.span
+    +ragged*weights.ragged
+    +heightRows*weights.height
+    +inversions*weights.order;
+  return {score:score,heightRows:heightRows,whitespaceCells:whitespaceCells,
+    whitespaceRatio:totalCells?whitespaceCells/totalCells:0,
+    columnOccupancy:colOcc,balanceVariance:variance,spanDeviation:spanDev,
+    ragged:ragged,inversions:inversions,occupiedCells:occupied,
+    overlaps:anyOverlap(placements)};
+}
+/* Occupancy helpers: occ[row] is a bitmask over columns. */
+function fits(occ,col,row,span,rows){
+  var mask=((1<<span)-1)<<col;
+  for(var r=row;r<row+rows;r++) if((occ[r]||0)&mask) return false;
+  return true;
+}
+function occupy(occ,col,row,span,rows){
+  var next=occ.slice(),mask=((1<<span)-1)<<col;
+  for(var r=row;r<row+rows;r++)next[r]=(next[r]||0)|mask;
+  return next;
+}
+function earliestRow(occ,col,span,rows,maxRows){
+  // Sliding window over per-row blocked flags: O(height) instead of O(height*rows).
+  var mask=((1<<span)-1)<<col,blockedInWindow=0,limit=Math.min(maxRows,occ.length+rows);
+  for(var r=0;r<limit;r++){
+    if((occ[r]||0)&mask)blockedInWindow++;
+    if(r>=rows&&((occ[r-rows]||0)&mask))blockedInWindow--;
+    if(r>=rows-1&&blockedInWindow===0)return r-rows+1;
+  }
+  return -1;
+}
+function candidatesFor(block,occ,grid){
+  var out=[],seen={};
+  var maxSpan=Math.min(block.maxSpan,grid.columns);
+  var minSpan=Math.min(block.minSpan,maxSpan);
+  for(var span=minSpan;span<=maxSpan;span++){
+    var rows=blockRows(block,span,grid);
+    for(var col=0;col+span<=grid.columns;col++){
+      var first=earliestRow(occ,col,span,rows,grid.maxRows);
+      if(first<0)continue;
+      // earliest fit plus small downward offsets (whitespace/balance trade-offs)
+      for(var off=0;off<=2;off++){
+        var row=first+off;
+        if(row+rows>grid.maxRows||!fits(occ,col,row,span,rows))continue;
+        var key=col+','+row+','+span;
+        if(seen[key])continue;seen[key]=1;
+        out.push({id:block.id,type:block.type,col:col,row:row,colSpan:span,rowSpan:rows});
+      }
+    }
+  }
+  return out;
+}
+function finish(placements,blocks,grid,weights,method){
+  var ev=evaluateLayout(placements,blocks,grid,weights);
+  var enriched=placements.map(function(p){
+    var g=placementGeom(p,grid);
+    return Object.assign({},p,{x:g.x,y:g.y,w:g.w,h:g.h});
+  });
+  return {placements:enriched,score:ev.score,metrics:ev,method:method,
+          grid:Object.assign({},grid),weights:Object.assign({},weights)};
+}
+/* Greedy baseline: preferred span, first-fit top-left. */
+function greedyLayout(blocks,grid,weights){
+  grid=Object.assign({},DEFAULT_GRID,grid||{});
+  var occ=[],placements=[];
+  blocks.forEach(function(block){
+    var span=Math.min(block.prefSpan,grid.columns);
+    var rows=blockRows(block,span,grid),best=null;
+    for(var row=0;row+rows<=grid.maxRows&&!best;row++)
+      for(var col=0;col+span<=grid.columns;col++)
+        if(fits(occ,col,row,span,rows)){best={id:block.id,type:block.type,col:col,row:row,colSpan:span,rowSpan:rows};break;}
+    if(best){occ=occupy(occ,best.col,best.row,best.colSpan,best.rowSpan);placements.push(best);}
+  });
+  return finish(placements,blocks,grid,weights,'greedy');
+}
+/* Beam-search constraint solver. State = occupancy + placements so far;
+   partial cost uses the same objective on the partial layout plus a small
+   hole penalty, keeping the best `beamWidth` states per block. */
+function solveLayout(blocks,grid,weights,beamWidth){
+  grid=Object.assign({},DEFAULT_GRID,grid||{});
+  weights=Object.assign({},DEFAULT_WEIGHTS,weights||{});
+  beamWidth=beamWidth||80;
+  // Incremental objective state, so expanding a state is O(columns), not a
+  // full re-evaluation: height, occupied cells, per-column occupancy,
+  // span deviation, bottom range, reading-order inversions.
+  function costOf(st){
+    var whitespace=Math.max(0,st.height*grid.columns-st.occupied);
+    var mean=0,i;for(i=0;i<grid.columns;i++)mean+=st.colOcc[i];mean/=grid.columns;
+    var variance=0;for(i=0;i<grid.columns;i++)variance+=(st.colOcc[i]-mean)*(st.colOcc[i]-mean);
+    variance/=grid.columns;
+    var ragged=st.placements.length?st.maxBottom-st.minBottom:0;
+    return whitespace*weights.whitespace+variance*weights.balance
+      +st.spanDev*weights.span+ragged*weights.ragged
+      +st.height*weights.height+st.inversions*weights.order;
+  }
+  var beam=[{occ:[],placements:[],height:0,occupied:0,
+             colOcc:new Array(grid.columns).fill(0),spanDev:0,
+             minBottom:Infinity,maxBottom:0,inversions:0}];
+  blocks.forEach(function(block){
+    var next=[];
+    beam.forEach(function(state){
+      candidatesFor(block,state.occ,grid).forEach(function(cand){
+        var bottom=cand.row+cand.rowSpan,inversions=state.inversions;
+        state.placements.forEach(function(p){if(bottom<=p.row)inversions++;});
+        var colOcc=state.colOcc.slice();
+        for(var c=cand.col;c<cand.col+cand.colSpan;c++)colOcc[c]+=cand.rowSpan;
+        var st={occ:occupy(state.occ,cand.col,cand.row,cand.colSpan,cand.rowSpan),
+          placements:state.placements.concat([cand]),
+          height:Math.max(state.height,bottom),
+          occupied:state.occupied+cand.colSpan*cand.rowSpan,
+          colOcc:colOcc,
+          spanDev:state.spanDev+Math.abs(cand.colSpan-block.prefSpan),
+          minBottom:Math.min(state.minBottom,bottom),
+          maxBottom:Math.max(state.maxBottom,bottom),
+          inversions:inversions};
+        st.cost=costOf(st);
+        next.push(st);
+      });
+    });
+    next.sort(function(a,b){return a.cost-b.cost;});
+    // dedupe identical occupancy signatures, keep beam diverse
+    var seen={},pruned=[];
+    for(var i=0;i<next.length&&pruned.length<beamWidth;i++){
+      var sig=next[i].occ.join('.')+'|'+next[i].placements[next[i].placements.length-1].colSpan;
+      if(seen[sig])continue;seen[sig]=1;pruned.push(next[i]);
+    }
+    beam=pruned.length?pruned:next.slice(0,beamWidth);
+  });
+  var best=null;
+  beam.forEach(function(state){
+    var ev=evaluateLayout(state.placements,blocks,grid,weights);
+    if(!best||ev.score<best.ev.score)best={state:state,ev:ev};
+  });
+  var result=finish(best.state.placements,blocks,grid,weights,'beam');
+  // Safety net: never return worse than greedy under the same objective.
+  var greedy=greedyLayout(blocks,grid,weights);
+  if(greedy.score<result.score){greedy.method='beam(greedy-fallback)';return greedy;}
+  return result;
+}
+/* ---------------- UI ---------------- */
+var PRESETS={magazine:'雜誌專題',news:'新聞頭版',photo:'攝影散文',poster:'海報'};
+var COLORS={title:'#2b2118',text:'#ffffff',image:'#b8c9be',quote:'#f3d9b8',caption:'#e8e2d2'};
+var state={preset:'magazine',seed:7,count:10,
+  grid:Object.assign({},DEFAULT_GRID),weights:Object.assign({},DEFAULT_WEIGHTS),
+  blocks:[],result:null,greedy:null};
+var $=function(id){return document.getElementById(id);};
+function solve(){
+  state.blocks=createBlocks(state.preset,state.seed,state.count);
+  var t0=(window.performance&&performance.now)?performance.now():Date.now();
+  state.result=solveLayout(state.blocks,state.grid,state.weights);
+  var t1=(window.performance&&performance.now)?performance.now():Date.now();
+  state.greedy=greedyLayout(state.blocks,state.grid,state.weights);
+  state.solveMs=t1-t0;
+  render();
+}
+function drawLayout(ctx,result,ox,oy,scale,grid,blocks){
+  var pageW=grid.margin*2+grid.columns*grid.colW+(grid.columns-1)*grid.gutter;
+  var pageH=grid.margin*2+result.metrics.heightRows*grid.baseline;
+  ctx.save();ctx.translate(ox,oy);ctx.scale(scale,scale);
+  ctx.fillStyle='#fffdf6';ctx.fillRect(0,0,pageW,pageH);
+  ctx.strokeStyle='#cbbfa5';ctx.strokeRect(0,0,pageW,pageH);
+  if($('showGrid').checked){
+    ctx.fillStyle='rgba(255,138,92,.10)';
+    for(var c=0;c<grid.columns;c++)
+      ctx.fillRect(grid.margin+c*(grid.colW+grid.gutter),grid.margin,grid.colW,pageH-2*grid.margin);
+  }
+  if($('showBaseline').checked){
+    ctx.strokeStyle='rgba(90,140,200,.25)';ctx.lineWidth=1/scale;
+    for(var r=0;r<=result.metrics.heightRows;r++){
+      var y=grid.margin+r*grid.baseline;
+      ctx.beginPath();ctx.moveTo(grid.margin,y);ctx.lineTo(pageW-grid.margin,y);ctx.stroke();
+    }
+  }
+  var byId={};blocks.forEach(function(b){byId[b.id]=b;});
+  result.placements.forEach(function(p){
+    var b=byId[p.id],inset=3;
+    ctx.fillStyle=COLORS[p.type]||'#ddd';
+    ctx.fillRect(p.x+inset,p.y+inset,p.w-2*inset,p.h-2*inset);
+    ctx.strokeStyle='rgba(60,45,30,.55)';ctx.lineWidth=1.2/scale;
+    ctx.strokeRect(p.x+inset,p.y+inset,p.w-2*inset,p.h-2*inset);
+    ctx.fillStyle=p.type==='title'?'#f7ead2':'#4a3f30';
+    ctx.font='bold 15px system-ui';
+    ctx.fillText((b?b.label:p.id)+' · 跨'+p.colSpan+'欄',p.x+10,p.y+22);
+    if(p.type==='image'){
+      ctx.strokeStyle='rgba(60,90,70,.6)';
+      ctx.beginPath();ctx.moveTo(p.x+inset,p.y+inset);ctx.lineTo(p.x+p.w-inset,p.y+p.h-inset);
+      ctx.moveTo(p.x+p.w-inset,p.y+inset);ctx.lineTo(p.x+inset,p.y+p.h-inset);ctx.stroke();
+      ctx.beginPath();ctx.arc(p.x+p.w*0.72,p.y+p.h*0.3,16,0,Math.PI*2);ctx.stroke();
+    }else if(p.type==='text'||p.type==='caption'){
+      ctx.fillStyle='rgba(90,80,65,.55)';
+      var lines=Math.floor((p.h-36)/grid.baseline);
+      for(var i=0;i<lines;i++){
+        var lw=(p.w-20)*(i===lines-1?0.55:0.92);
+        ctx.fillRect(p.x+10,p.y+34+i*grid.baseline,lw,4);
+      }
+    }else if(p.type==='quote'){
+      ctx.font='italic 17px system-ui';ctx.fillStyle='#6b4a22';
+      ctx.fillText('「留白也是版面的一部分。」',p.x+10,p.y+52);
+    }
+  });
+  ctx.restore();
+  return {w:pageW*scale,h:pageH*scale};
+}
+function render(){
+  var g=state.grid,w=state.weights,res=state.result;
+  $('colsOut').textContent=g.columns;$('baselineOut').textContent=g.baseline;
+  $('wSpaceOut').textContent=w.whitespace.toFixed(1);
+  $('wBalanceOut').textContent=w.balance.toFixed(1);
+  $('countOut').textContent=state.count;
+  if(!res)return;
+  $('stScore').textContent=res.score.toFixed(1);
+  $('stGreedy').textContent=state.greedy.score.toFixed(1);
+  $('stWhite').textContent=Math.round(res.metrics.whitespaceRatio*100)+'%';
+  $('stHeight').textContent=res.metrics.heightRows;
+  $('stBalance').textContent=res.metrics.balanceVariance.toFixed(1);
+  $('stMs').textContent=Math.round(state.solveMs||0);
+  var gain=state.greedy.score-res.score;
+  $('verdict').textContent=gain>0.05
+    ?'求解器比貪婪法改善 '+gain.toFixed(1)+' 分（留白 '+res.metrics.whitespaceCells+' 格 vs 貪婪 '+state.greedy.metrics.whitespaceCells+' 格）。'
+    :'此參數下求解器與貪婪法同分——試著提高平衡權重或換種子。';
+  var cv=$('stage'),ctx=null;
+  try{ctx=cv.getContext('2d');}catch(e){}
+  if(ctx){
+    ctx.clearRect(0,0,cv.width,cv.height);
+    var showG=$('showGreedy').checked;
+    var pageW=g.margin*2+g.columns*g.colW+(g.columns-1)*g.gutter;
+    var scale=(showG?(cv.width/2-24):(cv.width-48))/pageW;
+    var drawn=drawLayout(ctx,res,24,20,scale,g,state.blocks);
+    ctx.fillStyle='#4a3f30';ctx.font='bold 16px system-ui';
+    ctx.fillText('求解器 score '+res.score.toFixed(1),24,drawn.h+48);
+    if(showG){
+      var d2=drawLayout(ctx,state.greedy,cv.width/2+12,20,scale,g,state.blocks);
+      ctx.fillText('貪婪法 score '+state.greedy.score.toFixed(1),cv.width/2+12,d2.h+48);
+    }
+  }
+  var byId={};state.blocks.forEach(function(b){byId[b.id]=b;});
+  var html='<table><tr><th>區塊</th><th>類型</th><th>欄 col</th><th>列 row</th><th>跨欄</th><th>列高</th><th>x, y</th><th>w × h</th></tr>';
+  res.placements.forEach(function(p){
+    html+='<tr><td>'+(byId[p.id]?byId[p.id].label:p.id)+'</td><td>'+TYPE_LABEL[p.type]+'</td><td>'+p.col+'</td><td>'+p.row+'</td><td>'+p.colSpan+'</td><td>'+p.rowSpan+'</td><td>'+Math.round(p.x)+', '+Math.round(p.y)+'</td><td>'+Math.round(p.w)+' × '+Math.round(p.h)+'</td></tr>';
+  });
+  $('placements').innerHTML=html+'</table>';
+}
+function init(){
+  var wrap=$('presetBtns');
+  Object.keys(PRESETS).forEach(function(key){
+    var b=document.createElement('button');b.textContent=PRESETS[key];
+    b.setAttribute('aria-pressed',key===state.preset?'true':'false');
+    b.addEventListener('click',function(){
+      state.preset=key;
+      Array.prototype.forEach.call(wrap.children,function(c){c.setAttribute('aria-pressed',c===b?'true':'false');});
+      solve();
+    });
+    wrap.appendChild(b);
+  });
+  $('cols').addEventListener('input',function(e){state.grid.columns=+e.target.value;solve();});
+  $('baseline').addEventListener('input',function(e){state.grid.baseline=+e.target.value;solve();});
+  $('wSpace').addEventListener('input',function(e){state.weights.whitespace=+e.target.value/10;solve();});
+  $('wBalance').addEventListener('input',function(e){state.weights.balance=+e.target.value/10;solve();});
+  $('count').addEventListener('input',function(e){state.count=+e.target.value;solve();});
+  $('seed').addEventListener('change',function(e){state.seed=+e.target.value;solve();});
+  $('solve').addEventListener('click',solve);
+  $('shuffle').addEventListener('click',function(){state.seed=state.seed*31+17;solve();});
+  ['showGrid','showBaseline','showGreedy'].forEach(function(id){$(id).addEventListener('change',render);});
+  solve();
+}
+init(); // script sits after the DOM it wires up
+window.__app={DEFAULT_GRID:DEFAULT_GRID,DEFAULT_WEIGHTS:DEFAULT_WEIGHTS,TYPE_LABEL:TYPE_LABEL,
+  createBlocks:createBlocks,blockRows:blockRows,spanWidth:spanWidth,placementGeom:placementGeom,
+  overlaps:overlaps,anyOverlap:anyOverlap,evaluateLayout:evaluateLayout,
+  greedyLayout:greedyLayout,solveLayout:solveLayout,candidatesFor:candidatesFor,
+  state:state,solve:solve,render:render};
+</script>
+</body>
+</html>
